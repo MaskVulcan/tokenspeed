@@ -111,12 +111,13 @@ fn run_worker(
             }
         };
         teardown.active = Some(chunk);
-        let result = transfer(
+        let result = transfer_counted(
             file.raw_fd(),
             chunk,
             &mut bounce,
             &mut piece_states,
             max_io_bytes,
+            &shared.bounce_bytes,
             &mut issue_direct,
         );
         let mut finished = Vec::new();
@@ -127,12 +128,34 @@ fn run_worker(
     }
 }
 
+#[cfg(test)]
 fn transfer(
     fd: RawFd,
     chunk: Chunk,
     bounce: &mut Option<BounceMemory>,
     piece_states: &mut Vec<PieceIoState>,
     max_io_bytes: usize,
+    issue_direct: impl FnMut(RawFd, Chunk) -> io::Result<usize>,
+) -> Result<(), IoError> {
+    let bounce_bytes = std::sync::atomic::AtomicU64::new(0);
+    transfer_counted(
+        fd,
+        chunk,
+        bounce,
+        piece_states,
+        max_io_bytes,
+        &bounce_bytes,
+        issue_direct,
+    )
+}
+
+fn transfer_counted(
+    fd: RawFd,
+    chunk: Chunk,
+    bounce: &mut Option<BounceMemory>,
+    piece_states: &mut Vec<PieceIoState>,
+    max_io_bytes: usize,
+    bounce_bytes: &std::sync::atomic::AtomicU64,
     issue_direct: impl FnMut(RawFd, Chunk) -> io::Result<usize>,
 ) -> Result<(), IoError> {
     let piece_idx = usize::from(chunk.piece);
@@ -142,7 +165,7 @@ fn transfer(
     match piece_states[piece_idx] {
         PieceIoState::Bounce => {
             let buf = ensure_bounce(bounce, max_io_bytes.max(chunk.len))?;
-            transfer_bounced(fd, chunk, buf)
+            transfer_bounced(fd, chunk, buf, bounce_bytes)
         }
         PieceIoState::Direct => match transfer_raw(fd, chunk, issue_direct) {
             (_, Ok(())) => Ok(()),
@@ -176,7 +199,7 @@ fn transfer(
                     len: chunk.len - moved,
                     ..chunk
                 };
-                match transfer_bounced(fd, suffix, buf) {
+                match transfer_bounced(fd, suffix, buf, bounce_bytes) {
                     Err(IoError::Short { done, eof, .. }) => Err(IoError::Short {
                         expected: chunk.len,
                         done: moved + done,
@@ -202,12 +225,18 @@ fn ensure_bounce(
     Ok(bounce.as_ref().expect("just initialized"))
 }
 
-fn transfer_bounced(fd: RawFd, chunk: Chunk, bounce: &BounceMemory) -> Result<(), IoError> {
+fn transfer_bounced(
+    fd: RawFd,
+    chunk: Chunk,
+    bounce: &BounceMemory,
+    bounce_bytes: &std::sync::atomic::AtomicU64,
+) -> Result<(), IoError> {
     assert!(chunk.len <= bounce.size());
     if chunk.direction == Direction::Write {
         bounce
             .copy_from_caller(0, chunk.address, chunk.len)
             .map_err(IoError::Os)?;
+        bounce_bytes.fetch_add(chunk.len as u64, Ordering::Relaxed);
     }
     let bounce_chunk = Chunk {
         address: bounce.address(),
@@ -218,6 +247,9 @@ fn transfer_bounced(fd: RawFd, chunk: Chunk, bounce: &BounceMemory) -> Result<()
         let copy = bounce
             .copy_to_caller(0, chunk.address, moved)
             .map_err(IoError::Os);
+        if copy.is_ok() {
+            bounce_bytes.fetch_add(moved as u64, Ordering::Relaxed);
+        }
         // Preserve backing-file errors (EOF or hard I/O faults) over any
         // caller-memory copy fault while still delivering valid prefix bytes.
         if result.is_ok() {
@@ -1078,13 +1110,15 @@ mod tests {
             len: 2 * ALIGNMENT,
             piece: 0,
         };
+        let bounce_bytes = std::sync::atomic::AtomicU64::new(0);
         assert_eq!(
-            transfer_bounced(file.raw_fd(), chunk, &bounce),
+            transfer_bounced(file.raw_fd(), chunk, &bounce, &bounce_bytes),
             Err(IoError::Short {
                 expected: 2 * ALIGNMENT,
                 done: ALIGNMENT,
                 eof: true,
             })
         );
+        assert_eq!(bounce_bytes.load(Ordering::Relaxed), 0);
     }
 }
